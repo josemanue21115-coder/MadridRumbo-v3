@@ -4,6 +4,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# --- Persistencia PB3 ---
+# El historial de producto usa PostgreSQL; el checkpoint del grafo sigue en memoria.
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+
 # --- Ingesta y chunking ---
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 100
@@ -34,6 +38,29 @@ elif EMBEDDING_PROVIDER == "gemini":
 # API Keys
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+# Credencial y límites de protección de la API REST.
+API_KEY = os.getenv("API_KEY", "")
+
+# Orígenes de clientes web autorizados para solicitudes CORS.
+CORS_ORIGINS = [
+    origen.strip()
+    for origen in os.getenv("CORS_ORIGINS", "").split(",")
+    if origen.strip()
+]
+
+
+def _entero_positivo_entorno(nombre: str, predeterminado: int) -> int:
+    """Lee un entero positivo del entorno o devuelve su valor predeterminado."""
+    try:
+        valor = int(os.getenv(nombre, ""))
+    except (TypeError, ValueError):
+        return predeterminado
+    return valor if valor > 0 else predeterminado
+
+
+RATE_LIMIT_PER_MINUTE = _entero_positivo_entorno("RATE_LIMIT_PER_MINUTE", 30)
+ASK_TIMEOUT_SECONDS = _entero_positivo_entorno("ASK_TIMEOUT_SECONDS", 300)
 
 EMBED_BATCH_SIZE = 100
 EMBEDDINGS_JSON = OUTPUT_DIR / "embeddings.json"
@@ -230,3 +257,17 @@ PREGUNTA_PRECIO = "¿Cuánto cuesta el {titulo}?"
 PREGUNTA_PRECIO_CON_ZONA = "Tarifa y precio del {titulo} {zona}"
 # Frase con la que el RAG se abstiene (definida en rag/prompt.py; un test vigila que coincida).
 FRASE_ABSTENCION = "No lo sé, no está en los documentos."
+
+# --- API (spec 013) ---
+# Límite de los identificadores recibidos por la API (spec 016, T2).
+API_THREAD_ID_MAX_LENGTH = 128
+API_CONVERSACION_NO_ENCONTRADA = "Conversación no encontrada"
+API_ERROR_ARRANQUE_DB = "No se pudo preparar la persistencia PostgreSQL. Revisa la configuración y la conexión."
+
+# Texto que se devuelve en `error` cuando el agente rechaza una consulta sin dar motivo.
+API_AVISO_RECHAZO_GENERICO = "El agente no ha podido procesar la consulta."
+
+# Mensaje genérico cuando el agente falla de forma inesperada (error 500): no revela detalles internos.
+API_ERROR_INTERNO = "Ha ocurrido un error inesperado al procesar la consulta. Inténtalo de nuevo más tarde."
+# Aviso de la ruta de historial mientras no esté conectada a la base de datos (error 501).
+API_MENSAJES_NO_IMPLEMENTADO = "El historial de mensajes todavía no está disponible."

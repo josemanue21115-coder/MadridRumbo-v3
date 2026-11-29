@@ -8,10 +8,14 @@ openai>=1.40.0
 google-genai>=0.3.0
 python-dotenv>=1.0.1
 chromadb>=0.5.0
-sentence-transformers>=3.0.0
 scikit-learn>=1.4.0
 streamlit
 fonttools
 pytest
 tzdata
 certifi
+sqlmodel>=0.0.22,<1
+psycopg2-binary>=2.9,<3
+fastapi
+uvicorn
+httpx

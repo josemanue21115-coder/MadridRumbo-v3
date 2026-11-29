@@ -1,6 +1,6 @@
 # MadridRumbo
 
-> **Project Break 2 · Sprints 11–13 | AI Engineering Bootcamp**  
+> **Project Break 3 · Sprints 11–13 | AI Engineering Bootcamp**<br>
 > **Grupo 2:** Rubén Jiménez Gutiérrez, Guzmán López Barceló, José Manuel Gil Ruiz.
 
 ## Alcance
@@ -62,8 +62,16 @@ El sistema separa la preparación offline del corpus de la conversación online.
 
                          CONSULTA Y CONVERSACIÓN
 
- CLI / Streamlit
-        ↓
+ CLI (main.py)        Streamlit (front.py)
+       │                      │ HTTP + api_key
+       │                      ↓
+       │            API FastAPI (app.py) ──────→ PostgreSQL
+       │            /health · /ask · /approve    (historial por thread_id)
+       │            /threads/{id}/messages
+       │            clave · límite · timeout · CORS · logs
+       │                      │
+       └──────────┬───────────┘
+                  ↓
  src.agent (fachada pública)
         ↓
  LangGraph: Supervisor → especialistas → Sintetizador
@@ -77,6 +85,15 @@ El sistema separa la preparación offline del corpus de la conversación online.
  respuesta, planes, log, traza, HITL y estado por thread_id
 ```
 
+**Despliegue.** La API se empaqueta con Docker y se publica en Render junto a una base de datos PostgreSQL; Streamlit se ejecuta en local y la consume por HTTPS.
+
+```text
+ Dockerfile ──→ Render: Web Service (Docker) ──→ Render: PostgreSQL
+                  │   imagen con chroma/chroma.sqlite3
+                  └── variables: API_KEY · DATABASE_URL · claves del proveedor
+
+ Streamlit (local) ── HTTPS + api_key ──→ https://<servicio>.onrender.com
+```
 El supervisor pide al modelo una lista JSON de roles válidos y aplica las reglas de seguridad en Python. Si la respuesta del proveedor falla, no es JSON válido o contiene roles incorrectos, se usa un fallback determinista y se conserva un diagnóstico técnico seguro. Las consultas textuales sobre tarifas se redirigen al RAG si no aportan una imagen válida; una mención a una foto o cartel no basta.
 
 ### Grafo multiagente
@@ -140,7 +157,9 @@ Mientras haya un plan pendiente, los clientes bloquean mensajes nuevos. Un recha
 ```text
 MadridRumbo/
 ├── main.py                         # Cliente CLI del grafo
-├── app.py                          # Cliente web Streamlit del mismo grafo
+├── front.py                        # Cliente web Streamlit de la API (HTTP)
+├── app.py                          # API REST (FastAPI)
+├── Dockerfile · .dockerignore      # Imagen Docker de la API
 ├── config.py                       # Configuración centralizada
 ├── model_auth.py                   # Lectura/solicitud de claves de modelos
 ├── requirements.txt
@@ -155,16 +174,18 @@ MadridRumbo/
 │   ├── agent.py · graph.py · estado.py
 │   ├── supervisor.py · supervisor_reglas.py · catalogo_roles.py
 │   ├── sintetizador.py · depuracion.py · modelos.py · reloj.py
+│   ├── db.py · history.py · models.py   # PostgreSQL (SQLModel) e historial
+│   ├── api/                        # Esquemas, servicio, historial, seguridad y logs de la API
 │   ├── agents/                     # rag, horarios, rutas, auxiliar y tarifas
 │   ├── tools/                      # allowlist y herramientas del grafo
-│   └── clientes/                   # contrato, sesión, CLI, presentación y modo simulado
+│   └── clientes/                   # contrato, sesión, CLI, cliente HTTP, presentación y modo simulado
 ├── entregables/                    # Entregables del proyecto
 ├── data/                           # Corpus CRTM
 ├── assets/                         # Icono e imagen demo
 ├── output/                         # Artefactos generados
-├── chroma/                         # Índice vectorial persistente, generado localmente
+├── chroma/                         # Índice vectorial persistente (chroma.sqlite3 versionado)
 ├── specs/                          # Especificaciones, planes, tareas y validaciones SDD
-├── docs/                           # Constitución, plantillas y guía de tests
+├── docs/                           # Constitución, plantillas, guía de tests y guía de despliegue en Render
 ├── tests/                          # Suite sin llamadas a servicios reales
 └── AGENTS.md                       # Guía del proyecto para el agente utilizado en SDD
 ```
@@ -199,7 +220,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-El stack utiliza Python, LangChain, LangGraph, ChromaDB, `google-genai`, Streamlit y pytest, entre otras dependencias indicadas en `requirements.txt`.
+El stack utiliza Python, LangChain, LangGraph, ChromaDB, `google-genai`, FastAPI, Uvicorn, SQLModel con PostgreSQL, Streamlit y pytest, entre otras dependencias indicadas en `requirements.txt`; la API se empaqueta con Docker.
 
 ### 3. Configurar las variables de entorno
 
@@ -212,9 +233,13 @@ GOOGLE_ROUTES_API_KEY=tu_clave_de_google_routes
 NOMINATIM_CONTACTO=tu_email_o_contacto
 EMT_CLIENT_ID=tu_client_id_de_la_emt
 EMT_PASS_KEY=tu_passkey_de_la_emt
+API_KEY=una_clave_larga_y_aleatoria
+DATABASE_URL=postgresql://usuario:contraseña@localhost:5432/base
 ```
 
 `GEMINI_API_KEY` es necesaria para generación, embeddings Gemini, el supervisor/especialistas y la visión. `OPENAI_API_KEY` solo es necesaria si se cambia el proveedor de embeddings en `config.py`. Las rutas reales requieren además [`GOOGLE_ROUTES_API_KEY`](https://developers.google.com/maps/documentation/routes/get-api-key?hl=es-419&utm_source=chatgpt.com) y un contacto para identificar la aplicación ante Nominatim. [`EMT_CLIENT_ID`](https://mobilitylabs.emtmadrid.es/) y [`EMT_PASS_KEY`](https://mobilitylabs.emtmadrid.es/) solo hacen falta para la alternativa en BiciMAD: sin ellas la ruta funciona igual, sin bici. Open-Meteo no necesita clave. Para Nominamit solamente hay que poner un correo, no hay que registrarse en ningún sitio.
+
+`API_KEY` y `DATABASE_URL` solo hacen falta para la API: la primera protege sus endpoints y la usa también Streamlit; la segunda indica el PostgreSQL donde se guarda el historial. `CORS_ORIGINS` y `API_BASE_URL` son opcionales y se explican en las secciones de la API y de Streamlit.
 
 > No incluyas claves en el código, en documentación ni en el repositorio.
 
@@ -263,7 +288,7 @@ python -m rag.rag_cli --ask "¿Qué es la Tarjeta Azul?" --k 4
 
 ## Uso de la aplicación
 
-Los clientes `main.py` y `app.py` consumen el mismo contrato de `src.agent`; no llaman al RAG directamente. Con el grafo real, una consulta puede usar Gemini, el RAG, Nominatim o Google Routes según el caso.
+Los clientes `main.py` y `front.py` consumen el mismo contrato de `src.agent`; no llaman al RAG directamente. Con el grafo real, una consulta puede usar Gemini, el RAG, Nominatim o Google Routes según el caso.
 
 ### Modo simulado, sin APIs
 
@@ -310,13 +335,138 @@ La demo usa conversaciones independientes para tres pedidos: horarios («¿Hasta
 
 ### Interfaz web con Streamlit
 
+Streamlit es un cliente de la API: no ejecuta el grafo, solo le envía las preguntas por HTTP. Necesita una API en marcha (en local, ver la sección siguiente, o la desplegada en Render) y la clave en `.env`:
+
+```env
+API_KEY=la_misma_clave_que_usa_la_API
+API_BASE_URL=https://<servicio>.onrender.com   # solo si la API no está en local
+```
+
 ```bash
-streamlit run app.py
+streamlit run front.py
 ```
 
 La aplicación conserva el historial y el `thread_id` en la sesión del navegador. Al enviar un mensaje, este aparece en el chat de inmediato con un indicador de espera. Bajo cada respuesta hay un desplegable **Pasos seguidos** con las tools ejecutadas en ese turno (nombre, estado y extracto) y el registro visible; si el turno no ejecutó nada, no aparece. La barra lateral incluye los planes pendientes, selector cuando hay más de uno, botones **Aprobar** y **Rechazar**, **Nueva conversación** y un panel de depuración. Al existir un plan pendiente, el campo de chat queda desactivado hasta decidirlo.
 
 El panel web oculta los diagnósticos técnicos del supervisor; el CLI sí los muestra. Al reiniciar el proceso se pierde el estado, porque el checkpointer actual está en memoria.
+
+
+### API REST (FastAPI)
+
+La API expone el agente por HTTP (spec 013) y conserva sus turnos finalizados en
+PostgreSQL (specs 014 y 016). Antes de arrancar, configura `DATABASE_URL` en el
+entorno local y comprueba que PostgreSQL esté accesible. La URL puede comenzar
+por `postgres://` o `postgresql://`; el proyecto selecciona el controlador
+`psycopg2` ya declarado en las dependencias. No incluyas credenciales reales en Git.
+
+El arranque crea las tablas que falten y aborta si no puede prepararlas; no aplica
+migraciones a tablas existentes. Se arranca desde la raíz del repositorio:
+
+```bash
+uvicorn app:app --reload
+```
+
+La documentación interactiva queda en `http://127.0.0.1:8000/docs`. Si ese puerto está ocupado, añade `--port 8001`. Para probarla sin gastar API, arráncala en modo simulado:
+
+```bash
+MADRIDRUMBO_GRAFO=falso uvicorn app:app --reload
+```
+
+Para desplegar la API con PostgreSQL en Render y consumirla desde Streamlit en local, consulta la [guía de despliegue en Render](docs/guía-despliegue-render.md).
+
+#### CORS por entorno
+
+La API lee `CORS_ORIGINS` como una lista de orígenes separados por comas. En local, añade la variable a tu `.env` (creado a partir de `.env.example`) y ajusta los orígenes que necesites:
+
+```env
+CORS_ORIGINS=http://127.0.0.1:8000,http://localhost:8000,http://127.0.0.1:8501,http://localhost:3000
+```
+
+En un entorno productivo, como el servicio de la API en Render, configura `CORS_ORIGINS` con los orígenes correspondientes a ese entorno. No copies automáticamente los orígenes locales a producción. Tras cambiar la variable, reinicia el servicio para que la API cargue la configuración.
+
+CORS controla qué respuestas cross-origin puede leer el navegador; no sustituye `API_KEY` ni bloquea solicitudes HTTP de otros clientes. Las llamadas que Streamlit realiza desde Python a la API no dependen de CORS.
+
+| Ruta | Para qué sirve |
+| --- | --- |
+| `GET /health` | Comprueba que el servicio está vivo e indica si el agente es real o simulado. |
+| `POST /ask` | Envía una pregunta. Con `auto_aprobar` activo, un plan único se aprueba solo. |
+| `POST /approve` | Aprueba o rechaza el plan pendiente de una conversación. |
+| `GET /threads/{thread_id}/messages` | Recupera los turnos guardados de ese hilo, ordenados por inserción. |
+
+El historial responde con una lista de mensajes `{role, content, orden}`. `orden`
+empieza en 1 dentro del hilo; los roles de los pares guardados son `user` y
+`assistant`. Cada turno confirmado guarda la pregunta original y la respuesta
+final en una única transacción. Un turno con planes pendientes todavía no aparece
+en el historial. Al rechazar el último plan se guarda la respuesta de rechazo,
+respetando `done=false` del agente para permitir continuar la conversación.
+
+| Código | Significado |
+|---|---|
+| 200 | Historial recuperado; una lista vacía indica un hilo conocido sin turnos guardados. |
+| 404 | «Conversación no encontrada»: ni existe en PostgreSQL ni lo reconoce el proceso actual. |
+| 422 | Entrada inválida, incluido un identificador recibido vacío, de espacios o mayor de 128 caracteres. |
+| 500 | Fallo interno de lectura o guardado; la respuesta no incluye detalles SQL ni credenciales. |
+
+Omitir `thread_id` o enviarlo como `null` en `/ask` crea un identificador nuevo.
+Un segmento ausente en `/threads//messages` no coincide con la ruta y devuelve 404.
+`/health` indica que la API arrancó y el modo del agente; no monitoriza continuamente
+la conexión a PostgreSQL. El modo simulado también necesita la base de datos.
+
+El historial guardado sobrevive a un reinicio de la API. Las preguntas y planes
+pendientes viven en la memoria del proceso: no se restauran tras reiniciar ni se
+comparten entre varios workers. Un hilo solo temporal puede pasar de 200 vacío a
+404 después de reiniciar. Esta integración no rehidrata la memoria del agente.
+
+Si falla el guardado, la API devuelve 500 y no repite automáticamente al agente.
+El rollback de PostgreSQL no deshace acciones del agente. Si se pierde la respuesta
+HTTP, consulta primero el historial cuando conozcas el `thread_id`: reenviar una
+petición no garantiza deduplicación y puede crear otro turno. Tampoco se promete
+serialización nueva de peticiones concurrentes sobre el mismo hilo.
+
+### Pruebas de integración del historial
+
+Las pruebas normales usan dobles y SQLite. Las de PostgreSQL son optativas:
+`SPEC016_TEST_DATABASE_URL` debe apuntar a una base **local y desechable** llamada
+`spec016`, con usuario `spec016`, sin parámetros adicionales de URL. Cada caso
+crea y elimina un esquema aleatorio propio; nunca apuntes esta configuración a
+datos que debas conservar. El contenedor usado para la validación es temporal y
+no constituye la configuración Docker de despliegue.
+
+```powershell
+$env:PYTHON_DOTENV_DISABLED = '1'
+# Configura SPEC016_TEST_DATABASE_URL con la URL temporal, sin guardarla en Git.
+python -m pytest tests/test_api_postgresql.py -q
+```
+
+Sin esa variable se omiten los casos de PostgreSQL con un motivo explícito.
+Las pruebas de UI compatibles con SPEC-015 también son optativas: requieren
+`SPEC016_FRONTEND_DIR` con copias revisadas de `front.py` y `api_http.py` del
+frontend; `tests/test_api_frontend_compat.py` usa AppTest y sustituye solo el
+transporte de red hacia la API local en proceso. No modifica la rama del frontend.
+La revisión conjunta con sus responsables sigue siendo necesaria antes del cierre
+de SPEC-016. El `Dockerfile` permite validar localmente la API contra PostgreSQL.
+
+### Persistencia, historial y empaquetado local
+
+El proyecto integra la persistencia del historial de conversaciones y el
+empaquetado local de la API.
+
+- **PostgreSQL y SQLModel:** se crean las tablas necesarias al arrancar la API y
+  se utiliza `DATABASE_URL` para seleccionar la base de datos.
+- **Historial:** los turnos finalizados se guardan como mensajes `user` y
+  `assistant`, asociados a un `thread_id`, y se recuperan mediante
+  `GET /threads/{thread_id}/messages`.
+- **Docker:** la API se ejecuta con Python 3.11 en una imagen ligera. El contenedor
+  puede conectarse a un PostgreSQL temporal mediante una red Docker local.
+- **Validación:** se comprobaron `GET /health`, `POST /ask` y la recuperación del
+  historial desde PostgreSQL. También se validó la construcción de la imagen con
+  `docker build`.
+- **Chroma:** el índice persistente `chroma/chroma.sqlite3` se conserva como
+  artefacto versionado del proyecto y se incluye expresamente en la imagen cuando
+  se construye el contenedor.
+
+El despliegue de la API en Render se describe en la [guía de despliegue en Render](docs/guía-despliegue-render.md).
+
 
 ### Imagen demo multimodal
 

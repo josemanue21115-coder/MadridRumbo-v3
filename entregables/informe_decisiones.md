@@ -1,20 +1,66 @@
-# Informe de decisiones — MadridRumbo (Project Break 2)
+# Informe de decisiones — MadridRumbo (Project Break 3)
 
 > Grupo 2: Rubén Jiménez Gutiérrez, Guzmán López Barceló, José Manuel Gil Ruiz.
 
-## 0. Ampliación del alcance y metodología SDD
+Se ha decidido dividir este documento en dos partes, incluyendo las decisiones relevantes de esta fase del proyecto y a la vez manteniendo las de la anterior, ya que se considera que al tratarse de un proyecto académico este se comprende mejor si se dispone de la imagen completa.
 
-Se ha decidido ampliar el alcance del proyecto. Originalmente este se restringía a tarifas y normativa relacionada con la red de transporte del Consorcio Regional de Transportes de Madrid. Al convertir el proyecto de un sistema RAG a otro multiagente las posibilidades de resolución de consultas se amplían enormemente, permitiendo ampliar el alcance a la consulta de rutas, horarios e información relacionada con el viaje.
+## Decisiones de la fase 3 - MLOps: API, datos y deployment
 
-Las funcionalidades de esta parte se desarrollaron con Spec-Driven Development, cada una con spec (requisitos en notación EARS), plan, tareas y validación.
+La fase se trabajó con desarrollo guiado por specs (SDD): requisitos EARS, plan, tareas y validación.
 
-## 1. Grafo: especialistas y momento HITL
+### Arquitectura desplegada
+
+```mermaid
+flowchart LR
+    F[Front Streamlit<br/>local] -->|HTTPS + api_key| W[Un Web Service Docker en Render<br/>FastAPI + agente LangGraph + RAG/Chroma]
+    W --> P[(PostgreSQL gestionado)]
+    W --> L[Gemini API<br/>generación y embeddings]
+    W --> X[Servicios externos<br/>Google Routes · Nominatim · BiciMAD]
+```
+
+### Contrato de la API
+
+- **Públicos:** `GET /health` y `GET /docs`.
+- **Protegidos por `api_key`:** `POST /ask`, `POST /approve` y `GET /threads/{thread_id}/messages`. Una clave ausente o incorrecta devuelve 401; si el servicio no tiene `API_KEY` configurada devuelve 503.
+- `POST /ask` transmite la pregunta al agente. Si queda un plan HITL pendiente, `POST /approve` lo aprueba o rechaza. Streamlit usa HTTP y no ejecuta ni importa el grafo; la autoaprobación empieza desactivada y no decide automáticamente entre varios planes.
+- Operación: límite predeterminado de 30 peticiones/minuto por clave y timeout de `/ask` de 300 s, configurables por entorno. `CORS_ORIGINS` limita orígenes de navegador; no es autenticación. Los logs JSON registran ruta, estado y duración, sin claves ni texto conversacional. `MADRIDRUMBO_GRAFO=falso` permite probar el agente simulado sin llamar al LLM.
+
+### Persistencia y prueba de vida
+
+- PostgreSQL contiene conversaciones y mensajes: `thread_id`, rol (`user` o `assistant`), contenido y orden. La pregunta y la respuesta final se guardan juntas en una transacción; el historial se consulta por `GET /threads/{thread_id}/messages`.
+- El checkpoint de LangGraph (`MemorySaver`/`InMemorySaver`) permanece en memoria del proceso. Un reinicio conserva el historial de turnos cerrados, pero pierde un plan HITL pendiente y no reanuda ese estado desde PostgreSQL.
+- **Prueba de vida confirmada en producción:** se completó un turno, se redeplegó el Web Service y después el `GET` protegido devolvió de nuevo la pregunta y la respuesta. En este repositorio público se deja el ejemplo `https://<servicio>.onrender.com/health`; el endpoint de historial tiene el formato `https://<servicio>.onrender.com/threads/{thread_id}/messages?api_key=<API_KEY>`. La [guía de despliegue](../docs/guía-despliegue-render.md) documenta el ejemplo.
+
+### Conclusiones de arquitectura y coste
+
+- Streamlit permanece en local; un único Web Service en Render ejecuta FastAPI, el agente y el índice RAG. Se mantienen juntos porque la API invoca el agente dentro del mismo proceso Python: un contenedor reduce componentes, saltos de red y configuración operativa. PostgreSQL es otro servicio gestionado para separar los datos persistentes del ciclo de vida del contenedor.
+- **Límite observado:** en el plan Free, tras inactividad el arranque en frío puede acercarse a un minuto. La primera comprobación o pregunta de la demo se retrasa; conviene abrir `/health` antes de empezar. El PostgreSQL gratuito caduca a los 30 días.
+- **Escalado:** si aumenta el uso, el primer paso es salir de Free: el mínimo indicado es $13/mes (Web Service $7 + PostgreSQL $6). Para dar más margen al agente, el siguiente perfil considerado es $31/mes (Web Service $25 + PostgreSQL $6). No se plantean aún varias réplicas ni colas: primero hay que medir el servicio con carga sostenida.
+- **Órdenes de magnitud:** la infraestructura actual Free cuesta $0/mes; el mínimo siempre activo cuesta $13/mes (los escenarios están en [informe-coste.md](informe-coste.md)). El código usa `gemini-3.5-flash-lite`. En la tarifa estándar de pago consultada el 29/11/2026, Google publica $0,30 por millón de tokens de entrada y $2,50 por millón de salida; `gemini-embedding-2` cuesta $0,20 por millón de tokens de texto. Como escenario no medido, una consulta sencilla con supervisor, un especialista y sintetizador, que sume 15.000 tokens de entrada + 2.000 de salida y 1.000 tokens de embedding, costaría `15.000 × $0,30 / 1M + 2.000 × $2,50 / 1M + 1.000 × $0,20 / 1M = $0,0097`, aproximadamente **$0,01 por `/ask`**. Dentro de la cuota gratuita de Gemini el coste directo puede ser $0. No se registra todavía `usage_metadata`, así que el consumo real puede variar; la estimación excluye APIs externas. ([Precios de Gemini API](https://ai.google.dev/gemini-api/docs/pricing))
+
+### CI/CD y despliegue
+
+- Antes de cada deploy comprobaríamos `python -m pytest -q tests/test_api_rutas.py::test_health_responde_ok` —no llama al LLM— y `docker build -t madridrumbo-api:local .`. No hay GitHub Actions: el control previo es manual.
+- Los secretos viven en `.env` local o en las variables del servicio de Render; no se suben al repositorio ni se escriben en los logs. Los registros JSON incluyen resultado y duración, no claves ni contenido conversacional.
+- El flujo actual es push a `main` y redeploy automático en Render. Un rollback consiste en volver a desplegar la versión anterior desde Render y comprobar `/health` y el historial. Desarrollo usa la máquina local y su `.env`; producción usa las variables configuradas en el servicio Render.
+
+### Tres fallos conocidos y siguiente acción
+
+1. **Arranque en frío de Render Free:** retrasa la primera petición tras inactividad. Antes de una demo, despertar el servicio con `/health`; si el uso crece, pasar a un Web Service de pago.
+2. **Gemini puede responder 503 bajo demanda:** se observó al probar el modelo de visión anterior; se cambió a `gemini-3.8-flash`. Como mejora, añadir reintento limitado con espera y registrar el resultado sin guardar prompts ni secretos.
+3. **Reinicio con HITL pendiente:** `MemorySaver` pierde el checkpoint aunque el historial de turnos cerrados siga en PostgreSQL. Como mejora, usar un checkpointer persistente y probar la recuperación después de un redeploy.
+
+---
+
+## Decisiones de fases anteriores - Grafo multiagente
+
+### 1. Grafo: especialistas y momento HITL
 
 Se decidió crear el grafo con un nodo supervisor, un nodo sintetizador de la respuesta e incluir los siguientes especialistas: auxiliar, rag, tarifas (multimodal) y rutas.
 
 **Momento HITL.** En el grafo la pausa ocurre **solo cuando hay un plan de ruta pendiente**.
 
-## 2. Tools
+### 2. Tools
 
 Todas viven en `src/tools/` y se ejecutan a través de `ejecutar_tool(nombre, args, traza)`, que aplica la allowlist `TOOLS_PERMITIDAS` y registra en la traza el nombre, los argumentos, el estado (ok, error o bloqueada) y un extracto del resultado.
 
@@ -26,11 +72,11 @@ Todas viven en `src/tools/` y se ejecutan a través de `ejecutar_tool(nombre, ar
 | `rag_ask` | RAG | Delega en `rag.responder.rag_ask`. |
 | `planificar_ruta` | API externa + RAG | Convierte origen y destino en coordenadas (Nominatim), pide el itinerario en transporte público (Google Routes) y consulta al RAG la zona y el precio. Si procede, añade una alternativa en BiciMAD (EMT) y el tiempo en el origen (Open-Meteo). Si falla la parte de BiciMAD o el clima, la ruta de transporte llega igual con un aviso. |
 
-## 3. HITL: una aprobación y un rechazo
+### 3. HITL: una aprobación y un rechazo
 
 Se decidió que el planificador de rutas, tras la pausa HITL, si se producía rechazo recalculase una nueva ruta. Pendiente de implementación en un futuro evolutivo.
 
-## 4. Multimodal: imagen usada y resultado
+### 4. Multimodal: imagen usada y resultado
 
 **Imagen.** `assets/imagen_demo.jpg` (800 x 260 px): captura de la sección «Billetes de autobuses EMT» de [RedTransporte](https://www.redtransporte.com/madrid/precios-abonos.html), tomada el 2026-10-14. Contiene cuatro precios:
 
@@ -43,9 +89,9 @@ Se decidió que el planificador de rutas, tras la pausa HITL, si se producía re
 
 **Por qué esta imagen.** Se probó antes con el plano nocturno de la EMT, pero no contenía importes y no permitía la demo de cálculo. No se encontró ningún cartel de tarifas ya hecho en imagen (las webs oficiales publican las tarifas como texto), así que se hizo una captura propia. Aviso: es una captura de una web de terceros, no un cartel oficial, y esa página no indica licencia; se usa con fines educativos.
 
-## 5. Clientes CLI y Streamlit
+### 5. Clientes CLI y Streamlit
 
-CLI y Streamlit son clientes del mismo grafo, con la pausa HITL, trazas visibles y nueva conversación. 
+La CLI es cliente directo del grafo y Streamlit lo es de la API (por HTTP, con clave), ambos con la pausa HITL, trazas visibles y nueva conversación.
 
 **Decisiones.**
 - **Contrato aislado en un solo archivo.** Adaptar el cliente al grafo real fue cambiar el formato de `plan` y añadir el identificador del plan, no reescribir nada.
@@ -54,7 +100,7 @@ CLI y Streamlit son clientes del mismo grafo, con la pausa HITL, trazas visibles
 - **El mensaje se dibuja antes de llamar al grafo.** Streamlit solo pintaba la pregunta al terminar el turno porque el historial se dibuja antes de la llamada; ahora se dibuja la burbuja y un indicador de espera primero.
 - **Demo cambiada.** Se sustituyó el pedido de la imagen por una ruta porque la ruta es el único flujo que enseña el HITL. La imagen demo puede seleccionarse mediante su referencia literal, pero no genera una pausa HITL ni habilita subida de archivos.
 
-## 6. Rutas, BiciMAD y clima
+### 6. Rutas, BiciMAD y clima
 
 **Por qué decide Python.** La bici se ofrece solo si no se pide hora, la distancia en línea recta entre origen y destino está entre 1 y 6 km, la estación de origen tiene bicis, la de destino huecos libres, ambas están a 500 m o menos y son distintas. Un tiempo no apto (lluvia, llovizna, nieve, tormenta, menos de 5 °C, más de 32 °C o viento de más de 30 km/h) evita ofrecerla. Los umbrales están en `config.py`. El clima solo se consulta si la bici es posible.
 
@@ -62,7 +108,7 @@ CLI y Streamlit son clientes del mismo grafo, con la pausa HITL, trazas visibles
 
 **Bloques literales.** Zona, precio, clima, bici y opción usada se añaden tal cual a la respuesta, porque el LLM los omitía o duplicaba (sección 8).
 
-## 7. Otras decisiones que impactan en el proyecto
+### 7. Otras decisiones que impactan en el proyecto
 
 Esta sección completa las decisiones que afectan a la arquitectura y al comportamiento global del sistema, más allá de las funcionalidades desarrolladas en las secciones anteriores.
 
@@ -76,7 +122,7 @@ Esta sección completa las decisiones que afectan a la arquitectura y al comport
 
 ---
 
-## 8. Fallos conocidos y siguientes pasos
+### 8. Fallos conocidos y siguientes pasos
 
 1. **`hora_actual` no conoce los festivos.** Solo distingue laborable, sábado y domingo, así que un festivo se trata como un día laborable y el especialista podría dar un horario equivocado. *Siguiente paso:* incorporar un calendario de festivos como dato (CSV) o consultarlo al RAG.
 2. **El bucle depende de que el LLM cumpla el protocolo JSON** (`{"tool","args"}` o `{"final"}`). Si no lo cumple, el especialista devuelve una nota de error controlada, pero la pregunta queda sin responder. *Siguiente paso:* pasar a `bind_tools` de LangChain o validar y reintentar una vez antes de rendirse; en MLOps, medir la tasa de respuestas no interpretables.
